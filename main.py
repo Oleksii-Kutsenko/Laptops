@@ -309,6 +309,7 @@ def format_rank(total_score: pd.Series, sensitivity: pd.DataFrame) -> pd.Series:
 
 # --- Fair price --------------------------------------------------------------
 
+
 def add_apple_interactions(features: pd.DataFrame) -> pd.DataFrame:
     """Give Apple its own RAM and storage slope."""
     is_apple = features["remainder__Brand_apple"]
@@ -362,7 +363,6 @@ def build_preprocessor() -> Pipeline:
             ("apple", FunctionTransformer(add_apple_interactions)),
         ]
     ).set_output(transform="pandas")
-
 
 
 @dataclass(frozen=True)
