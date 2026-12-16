@@ -13,28 +13,8 @@ SCORE_IMPUTER_NEIGHBORS = 5
 
 # --- Fair-price model --------------------------------------------------------
 
-
 MIN_REGRESSION_ROWS = 10
 IMPUTER_MAX_ITER = 50
-
-
-class PriceRegressor(StrEnum):
-    BAYESIAN_RIDGE = auto()
-    HUBER = auto()
-    PLS = auto()
-    KNN = auto()
-
-
-PRICE_BLEND_WEIGHTS: dict[PriceRegressor, float] = {
-    PriceRegressor.BAYESIAN_RIDGE: 1.0,
-    PriceRegressor.HUBER: 0.0,
-    PriceRegressor.PLS: 0.0,
-    PriceRegressor.KNN: 0.0,
-}
-HUBER_MAX_ITER = 1000
-PLS_COMPONENTS = 3
-KNN_NEIGHBORS = 5
-
 
 # --- Weight sensitivity ------------------------------------------------------
 
@@ -45,7 +25,13 @@ PERTURB_SEED = 42
 # --- Category mappings -------------------------------------------------------
 
 CONDITION_SCORES = {"new": 1.0, "refurbished": 0.65, "used": 0.0}
-SYSTEM_SCORES = {"windows": 0.0, "macos": 0.5, "linux": 1.0, "noos": 1.0}
+SYSTEM_SCORES = {
+    "chromeos": 0.0,
+    "windows": 0.25,
+    "macos": 0.625,
+    "linux": 1.0,
+    "noos": 1.0,
+}
 
 
 # --- Features and weights ----------------------------------------------------
@@ -114,17 +100,20 @@ class FeatureConfig:
 
 FEATURES: tuple[FeatureConfig, ...] = (
     FeatureConfig(Attribute.MULTI_CORE, weight=0.16),
-    FeatureConfig(Attribute.RAM, weight=0.16),
-    FeatureConfig(Attribute.GPU_OPENCL, weight=0.15),
+    FeatureConfig(Attribute.RAM, weight=0.15),
+    FeatureConfig(Attribute.GPU_OPENCL, weight=0.14),
     FeatureConfig(Attribute.TEMPERATURE, weight=0.14, invert=True),
     FeatureConfig(Attribute.BATTERY, weight=0.09),
     FeatureConfig(Attribute.CONDITION, weight=0.09, mapping=CONDITION_SCORES),
-    FeatureConfig(Attribute.WEIGHT, weight=0.05, invert=True),
+    FeatureConfig(Attribute.WEIGHT, weight=0.07, invert=True),
     FeatureConfig(Attribute.STORAGE, weight=0.05),
     FeatureConfig(Attribute.SYSTEM, weight=0.04, mapping=SYSTEM_SCORES),
     FeatureConfig(Attribute.PPI, weight=0.04),
     FeatureConfig(Attribute.BRAND_RELIABILITY, weight=0.03, invert=True),
 )
+
+# Minimum value per attribute; the shortlist is the Pareto front among laptops meeting all.
+BASELINES: dict[Attribute, float] = {Attribute.RAM: 64}
 
 PRICE_LOG_ATTRIBUTES: tuple[Attribute, ...] = (
     Attribute.MULTI_CORE,
@@ -133,9 +122,9 @@ PRICE_LOG_ATTRIBUTES: tuple[Attribute, ...] = (
     Attribute.BATTERY,
     Attribute.WEIGHT,
     Attribute.STORAGE,
-    Attribute.BRAND_RELIABILITY,
 )
 PRICE_LINEAR_ATTRIBUTES: tuple[Attribute, ...] = (
+    Attribute.BRAND_RELIABILITY,
     Attribute.YEAR,
     Attribute.SCREEN_SIZE,
     Attribute.TEMPERATURE,
@@ -152,4 +141,72 @@ PRICE_MODEL_ATTRIBUTES: tuple[Attribute, ...] = (
     *PRICE_LOG_ATTRIBUTES,
     *PRICE_LINEAR_ATTRIBUTES,
     *PRICE_CATEGORY_ATTRIBUTES,
+)
+
+
+# --- Fair-price model terms --------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Indicator:
+    """1 for laptops whose category `attribute` equals `value`, else 0.
+
+    `value` is the lowercase, trimmed form used after parsing. With
+    `present=False` the indicator is flipped: 0 for `value`, 1 otherwise.
+    """
+
+    attribute: Attribute
+    value: str
+    present: bool = True
+
+    def __post_init__(self) -> None:
+        if self.attribute.kind is not ValueKind.CATEGORY:
+            raise ValueError(
+                f"Indicator on {self.attribute.column!r}: needs a CATEGORY attribute."
+            )
+        if self.value != self.value.strip().lower():
+            raise ValueError(
+                f"Indicator value {self.value!r}: use the lowercase, trimmed form."
+            )
+
+
+@dataclass(frozen=True)
+class PriceTerm:
+    """Extra price-model input: the product of its factors.
+
+    Numeric factors are the scaled price-model inputs (log or linear), so the
+    same attribute twice gives a curve and two attributes an interaction.
+    """
+
+    name: str
+    factors: tuple[Attribute | Indicator, ...]
+
+    def __post_init__(self) -> None:
+        if not self.factors:
+            raise ValueError(f"Price term {self.name!r}: needs at least one factor.")
+
+
+APPLE = Indicator(Attribute.BRAND, "apple")
+NOT_APPLE_GPU = Indicator(Attribute.GPU_VENDOR, "apple", present=False)
+REFURBISHED = Indicator(Attribute.CONDITION, "refurbished")
+USED = Indicator(Attribute.CONDITION, "used")
+
+PRICE_TERMS: tuple[PriceTerm, ...] = (
+    # Apple: own RAM and storage slopes; Intel Macs priced apart.
+    PriceTerm("apple_ram", (APPLE, Attribute.RAM)),
+    PriceTerm("apple_storage", (APPLE, Attribute.STORAGE)),
+    PriceTerm("is_intel_mac", (APPLE, NOT_APPLE_GPU)),
+    # Second-hand laptops lose value with age at their own rate.
+    PriceTerm("refurbished_year", (REFURBISHED, Attribute.YEAR)),
+    PriceTerm("used_year", (USED, Attribute.YEAR)),
+    # Curves and interactions.
+    PriceTerm("multi_core_sq", (Attribute.MULTI_CORE, Attribute.MULTI_CORE)),
+    PriceTerm("gpu_sq", (Attribute.GPU_OPENCL, Attribute.GPU_OPENCL)),
+    PriceTerm("cpu_gpu", (Attribute.MULTI_CORE, Attribute.GPU_OPENCL)),
+    PriceTerm("apple_cpu", (APPLE, Attribute.MULTI_CORE)),
+    PriceTerm("year_sq", (Attribute.YEAR, Attribute.YEAR)),
+    PriceTerm("cpu_year", (Attribute.MULTI_CORE, Attribute.YEAR)),
+    PriceTerm("ram_cpu", (Attribute.RAM, Attribute.MULTI_CORE)),
+    PriceTerm("ram_gpu", (Attribute.RAM, Attribute.GPU_OPENCL)),
+    PriceTerm("weight_sq", (Attribute.WEIGHT, Attribute.WEIGHT)),
 )

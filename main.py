@@ -21,6 +21,7 @@ from sklearn.preprocessing import (
 )
 
 from config import (
+    BASELINES,
     FEATURES,
     IMPUTER_MAX_ITER,
     INPUT_CSV,
@@ -32,18 +33,19 @@ from config import (
     PRICE_LINEAR_ATTRIBUTES,
     PRICE_LOG_ATTRIBUTES,
     PRICE_MODEL_ATTRIBUTES,
+    PRICE_TERMS,
     SCORE_IMPUTER_NEIGHBORS,
     SHORTLIST_CSV,
     Attribute,
     Column,
     FeatureConfig,
+    Indicator,
     ValueKind,
 )
 
 
 class OutputColumn(StrEnum):
     TOTAL_SCORE = "Total Score"
-    MISSING = "Missing"
     RANK = "Rank"
     RANK_MIN = "Rank Min"
     RANK_MAX = "Rank Max"
@@ -71,7 +73,6 @@ def build_feature_weights() -> np.ndarray:
 
 FEATURE_WEIGHTS = build_feature_weights()
 REQUIRED_COLUMNS = frozenset({*Column, *(attribute.column for attribute in Attribute)})
-FEATURE_COLUMNS = [feature.attribute.column for feature in FEATURES]
 
 
 def column_names(attributes: tuple[Attribute, ...]) -> list[str]:
@@ -310,18 +311,65 @@ def format_rank(total_score: pd.Series, sensitivity: pd.DataFrame) -> pd.Series:
 # --- Fair price --------------------------------------------------------------
 
 
-def add_apple_interactions(features: pd.DataFrame) -> pd.DataFrame:
-    """Give Apple its own RAM and storage slope."""
-    is_apple = features["remainder__Brand_apple"]
-    return features.assign(
-        apple_ram=is_apple * features["log__RAM"],
-        apple_storage=is_apple * features["log__Storage"],
-        is_intel_mac=is_apple * (1 - features["remainder__GPU Vendor_apple"]),
+def price_input_column(factor: Attribute | Indicator) -> str:
+    """Column name of a price-term factor after the preprocessor's encode and scale steps.
+
+    The prefixes match the scaler's transformer names in build_preprocessor.
+    """
+    if isinstance(factor, Indicator):
+        if factor.attribute not in PRICE_CATEGORY_ATTRIBUTES:
+            raise ValueError(
+                f"Indicator on {factor.attribute.column!r}: not a price-model category."
+            )
+        return f"remainder__{factor.attribute.column}_{factor.value}"
+    if factor in PRICE_LOG_ATTRIBUTES:
+        return f"log__{factor.column}"
+    if factor in PRICE_LINEAR_ATTRIBUTES:
+        return f"linear__{factor.column}"
+    raise ValueError(
+        f"Price-term factor {factor.column!r}: not a numeric price-model input."
     )
 
 
+def validate_price_terms() -> None:
+    """Raise if PRICE_TERMS has duplicate names or factors the price model doesn't have."""
+    names = [term.name for term in PRICE_TERMS]
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        raise ValueError(f"Duplicate price-term names: {duplicates}")
+    for term in PRICE_TERMS:
+        for factor in term.factors:
+            price_input_column(factor)
+
+
+validate_price_terms()
+
+
+def factor_values(features: pd.DataFrame, factor: Attribute | Indicator) -> pd.Series:
+    column = price_input_column(factor)
+    if not isinstance(factor, Indicator):
+        return features[column]
+    # A category absent from the training rows gets no one-hot column: nobody has it.
+    if column in features:
+        is_value = features[column]
+    else:
+        is_value = pd.Series(0.0, index=features.index)
+    return is_value if factor.present else 1.0 - is_value
+
+
+def add_price_terms(features: pd.DataFrame) -> pd.DataFrame:
+    """Append one column per PRICE_TERMS entry: the product of its factors."""
+    term_columns = {}
+    for term in PRICE_TERMS:
+        product = factor_values(features, term.factors[0])
+        for factor in term.factors[1:]:
+            product = product * factor_values(features, factor)
+        term_columns[term.name] = product
+    return features.assign(**term_columns)
+
+
 def build_preprocessor() -> Pipeline:
-    """One-hot encode, impute numeric gaps from all columns, then log and/or scale numeric columns."""
+    """One-hot encode, log and/or scale numeric columns, impute numeric gaps from all columns, then add PRICE_TERMS."""
     log_columns = column_names(PRICE_LOG_ATTRIBUTES)
     linear_columns = column_names(PRICE_LINEAR_ATTRIBUTES)
     encoder = ColumnTransformer(
@@ -338,7 +386,6 @@ def build_preprocessor() -> Pipeline:
     imputer = IterativeImputer(
         max_iter=IMPUTER_MAX_ITER,
         keep_empty_features=True,
-        min_value=0.0,
         skip_complete=True,
     )
     log_and_scale = Pipeline(
@@ -347,7 +394,7 @@ def build_preprocessor() -> Pipeline:
             ("scale", StandardScaler()),
         ]
     )
-    # One-hot and missing-indicator columns pass through as 0/1.
+    # One-hot columns pass through as 0/1.
     scaler = ColumnTransformer(
         [
             ("log", log_and_scale, log_columns),
@@ -360,7 +407,7 @@ def build_preprocessor() -> Pipeline:
             ("encode", encoder),
             ("scale", scaler),
             ("impute", imputer),
-            ("apple", FunctionTransformer(add_apple_interactions)),
+            ("terms", FunctionTransformer(add_price_terms)),
         ]
     ).set_output(transform="pandas")
 
@@ -422,9 +469,11 @@ def build_price_model() -> Pipeline:
     )
 
 
-def print_price_model_quality(quality: PriceModelQuality, ridge_alpha: float) -> None:
+def print_price_model_quality(
+    quality: PriceModelQuality, model_name: str, ridge_alpha: float
+) -> None:
     print(
-        f"Fair-price model (BayesianRidge), leave-one-out over {quality.laptop_count} laptops:"
+        f"Fair-price model ({model_name}), leave-one-out over {quality.laptop_count} laptops:"
     )
     print(f"  median error:           {quality.median_abs_error_percent:.1f}%")
     print(f"  baseline median error:  {quality.baseline_median_abs_error_percent:.1f}%")
@@ -436,6 +485,7 @@ def print_price_model_quality(quality: PriceModelQuality, ridge_alpha: float) ->
 def estimate_fair_prices(
     parsed_attributes: pd.DataFrame, prices: pd.Series
 ) -> pd.DataFrame:
+    """Leave-one-out fair price per laptop and how far its actual price is from it."""
     if len(prices) < MIN_REGRESSION_ROWS:
         raise ValueError(
             f"Fair-price model needs at least {MIN_REGRESSION_ROWS} laptops, "
@@ -453,7 +503,7 @@ def estimate_fair_prices(
     ridge_alpha = regressor.lambda_ / regressor.alpha_
 
     quality = measure_price_model_quality(log_prices, predicted_log_prices)
-    print_price_model_quality(quality, ridge_alpha)
+    print_price_model_quality(quality, type(regressor).__name__, ridge_alpha)
 
     return pd.DataFrame(
         {
@@ -466,10 +516,21 @@ def estimate_fair_prices(
 
 
 # --- Pipeline ----------------------------------------------------------------
-def build_shortlist(report: pd.DataFrame, laptop_table: pd.DataFrame) -> pd.DataFrame:
-    """Laptops that reached the Pareto front in at least one weight variation, with URLs."""
-    is_shortlisted = report[OutputColumn.PARETO_PERCENT] > 0
-    shortlist = report[is_shortlisted]
+
+
+def build_shortlist(
+    report: pd.DataFrame, parsed_attributes: pd.DataFrame, laptop_table: pd.DataFrame
+) -> pd.DataFrame:
+    """Pareto front among laptops that meet every baseline, with URLs."""
+    meets = pd.Series(True, index=report.index)
+    for attribute, minimum in BASELINES.items():
+        meets &= parsed_attributes.loc[report.index, attribute.column] >= minimum
+    candidates = report[meets]
+    on_front = pareto_mask(
+        candidates[Column.PRICE].to_numpy(dtype=float),
+        candidates[OutputColumn.TOTAL_SCORE].to_numpy(dtype=float),
+    )
+    shortlist = candidates[on_front]
     urls = laptop_table.loc[shortlist.index, Column.URL]
     return shortlist.assign(**{Column.URL: urls})
 
@@ -485,7 +546,7 @@ class ActiveLaptops:
 
 
 def build_active_laptops(laptop_table: pd.DataFrame) -> ActiveLaptops:
-    """Parse and score every row (percentiles use all rows), then keep laptops with a URL."""
+    """Parse and score every row (min–max ranges use all rows), then keep laptops with a URL."""
     parsed_attributes = parse_attributes(laptop_table)
     feature_scores = score_features(parsed_attributes)
     has_url = normalize_text(laptop_table[Column.URL]).notna()
@@ -506,11 +567,6 @@ def read_laptop_table() -> pd.DataFrame:
         missing_list = ", ".join(missing_columns)
         raise KeyError(f"Missing required CSV columns: {missing_list}")
     return laptop_table
-
-
-def count_missing_features(parsed_attributes: pd.DataFrame) -> pd.Series:
-    is_missing = parsed_attributes[FEATURE_COLUMNS].isna()
-    return is_missing.sum(axis=1).rename(OutputColumn.MISSING)
 
 
 def analyze_scores(laptops: ActiveLaptops) -> pd.DataFrame:
@@ -536,7 +592,6 @@ def build_report(laptops: ActiveLaptops) -> pd.DataFrame:
         [
             laptops.names,
             laptops.prices,
-            count_missing_features(laptops.parsed_attributes),
             estimate_fair_prices(laptops.parsed_attributes, laptops.prices),
             analyze_scores(laptops),
         ],
@@ -552,11 +607,11 @@ def main() -> None:
     laptop_table = read_laptop_table()
     laptops = build_active_laptops(laptop_table)
     report = build_report(laptops)
-    print(report.round(2).to_string(index=False))
+    shortlist = build_shortlist(report, laptops.parsed_attributes, laptop_table)
+    print(shortlist.drop(columns=Column.URL).round(2).to_string(index=False))
 
-    shortlist = build_shortlist(report, laptop_table)
     shortlist.round(2).to_csv(SHORTLIST_CSV, index=False)
-    print(f"\nSaved {len(shortlist)} shortlisted laptops to {SHORTLIST_CSV.name}")
+    print(f"\nSaved {len(shortlist)} of {len(report)} laptops to {SHORTLIST_CSV.name}")
 
 
 if __name__ == "__main__":
