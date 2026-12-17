@@ -7,14 +7,13 @@ from pathlib import Path
 INPUT_CSV = Path(__file__).with_name("laptops.csv")
 SHORTLIST_CSV = INPUT_CSV.with_name("shortlist.csv")
 
-# --- Scoring -----------------------------------------------------------------
+# --- Imputation --------------------------------------------------------------
 
-SCORE_IMPUTER_NEIGHBORS = 5
+IMPUTER_MAX_ITER = 50
 
 # --- Fair-price model --------------------------------------------------------
 
 MIN_REGRESSION_ROWS = 10
-IMPUTER_MAX_ITER = 50
 
 # --- Weight sensitivity ------------------------------------------------------
 
@@ -99,17 +98,17 @@ class FeatureConfig:
 
 
 FEATURES: tuple[FeatureConfig, ...] = (
-    FeatureConfig(Attribute.MULTI_CORE, weight=0.16),
-    FeatureConfig(Attribute.RAM, weight=0.15),
-    FeatureConfig(Attribute.GPU_OPENCL, weight=0.14),
-    FeatureConfig(Attribute.TEMPERATURE, weight=0.14, invert=True),
-    FeatureConfig(Attribute.BATTERY, weight=0.09),
-    FeatureConfig(Attribute.CONDITION, weight=0.09, mapping=CONDITION_SCORES),
-    FeatureConfig(Attribute.WEIGHT, weight=0.07, invert=True),
-    FeatureConfig(Attribute.STORAGE, weight=0.05),
-    FeatureConfig(Attribute.SYSTEM, weight=0.04, mapping=SYSTEM_SCORES),
-    FeatureConfig(Attribute.PPI, weight=0.04),
-    FeatureConfig(Attribute.BRAND_RELIABILITY, weight=0.03, invert=True),
+    FeatureConfig(Attribute.MULTI_CORE, weight=0.159),
+    FeatureConfig(Attribute.RAM, weight=0.149),
+    FeatureConfig(Attribute.GPU_OPENCL, weight=0.139),
+    FeatureConfig(Attribute.TEMPERATURE, weight=0.139, invert=True),
+    FeatureConfig(Attribute.BATTERY, weight=0.089),
+    FeatureConfig(Attribute.CONDITION, weight=0.089, mapping=CONDITION_SCORES),
+    FeatureConfig(Attribute.WEIGHT, weight=0.069, invert=True),
+    FeatureConfig(Attribute.STORAGE, weight=0.049),
+    FeatureConfig(Attribute.SYSTEM, weight=0.040, mapping=SYSTEM_SCORES),
+    FeatureConfig(Attribute.PPI, weight=0.048),
+    FeatureConfig(Attribute.BRAND_RELIABILITY, weight=0.030, invert=True),
 )
 
 # Minimum value per attribute; the shortlist is the Pareto front among laptops meeting all.
