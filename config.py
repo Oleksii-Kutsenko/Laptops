@@ -7,13 +7,19 @@ from pathlib import Path
 INPUT_CSV = Path(__file__).with_name("laptops.csv")
 SHORTLIST_CSV = INPUT_CSV.with_name("shortlist.csv")
 
-# --- Imputation --------------------------------------------------------------
-
-IMPUTER_MAX_ITER = 50
-
 # --- Fair-price model --------------------------------------------------------
 
 MIN_REGRESSION_ROWS = 10
+IMPUTER_MAX_ITER = 50
+PRICE_HUBER_ALPHA = 10.0
+PRICE_HUBER_EPSILON = 1.2
+PRICE_HUBER_MAX_ITER = 1000
+
+# Accuracy check: grouped K-fold, repeated. Listings with the same brand, CPU score
+# and GPU score form one group and are always held out together.
+PRICE_CV_FOLDS = 10
+PRICE_CV_REPEATS = 10
+PRICE_CV_SEED = 0
 
 # --- Weight sensitivity ------------------------------------------------------
 
@@ -123,7 +129,6 @@ PRICE_LOG_ATTRIBUTES: tuple[Attribute, ...] = (
     Attribute.STORAGE,
 )
 PRICE_LINEAR_ATTRIBUTES: tuple[Attribute, ...] = (
-    Attribute.BRAND_RELIABILITY,
     Attribute.YEAR,
     Attribute.SCREEN_SIZE,
     Attribute.TEMPERATURE,
@@ -187,7 +192,6 @@ class PriceTerm:
 
 APPLE = Indicator(Attribute.BRAND, "apple")
 NOT_APPLE_GPU = Indicator(Attribute.GPU_VENDOR, "apple", present=False)
-REFURBISHED = Indicator(Attribute.CONDITION, "refurbished")
 USED = Indicator(Attribute.CONDITION, "used")
 
 PRICE_TERMS: tuple[PriceTerm, ...] = (
@@ -195,8 +199,7 @@ PRICE_TERMS: tuple[PriceTerm, ...] = (
     PriceTerm("apple_ram", (APPLE, Attribute.RAM)),
     PriceTerm("apple_storage", (APPLE, Attribute.STORAGE)),
     PriceTerm("is_intel_mac", (APPLE, NOT_APPLE_GPU)),
-    # Second-hand laptops lose value with age at their own rate.
-    PriceTerm("refurbished_year", (REFURBISHED, Attribute.YEAR)),
+    # Used laptops lose value with age at their own rate.
     PriceTerm("used_year", (USED, Attribute.YEAR)),
     # Curves and interactions.
     PriceTerm("multi_core_sq", (Attribute.MULTI_CORE, Attribute.MULTI_CORE)),

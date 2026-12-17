@@ -10,8 +10,8 @@ from scipy.stats import rankdata
 from sklearn.compose import ColumnTransformer
 from sklearn.experimental import enable_iterative_imputer  # noqa: F401
 from sklearn.impute import IterativeImputer
-from sklearn.linear_model import BayesianRidge
-from sklearn.model_selection import LeaveOneOut, cross_val_predict
+from sklearn.linear_model import HuberRegressor
+from sklearn.model_selection import GroupKFold, LeaveOneOut, cross_val_predict
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import (
     FunctionTransformer,
@@ -30,6 +30,12 @@ from config import (
     PERTURB_SEED,
     PERTURB_SPREAD,
     PRICE_CATEGORY_ATTRIBUTES,
+    PRICE_CV_FOLDS,
+    PRICE_CV_REPEATS,
+    PRICE_CV_SEED,
+    PRICE_HUBER_ALPHA,
+    PRICE_HUBER_EPSILON,
+    PRICE_HUBER_MAX_ITER,
     PRICE_LINEAR_ATTRIBUTES,
     PRICE_LOG_ATTRIBUTES,
     PRICE_MODEL_ATTRIBUTES,
@@ -164,60 +170,6 @@ def parse_prices(laptop_table: pd.DataFrame) -> pd.Series:
     return prices
 
 
-# --- Imputation --------------------------------------------------------------
-
-
-def impute_attributes(parsed_attributes: pd.DataFrame) -> pd.DataFrame:
-    """Fill numeric gaps once, from every price-model attribute, for both scoring and the price model.
-
-    Numbers are log-scaled (PRICE_LOG_ATTRIBUTES) and standardized, categories
-    one-hot encoded; an iterative imputer fills the gaps, and the filled values
-    are mapped back to their units and clipped to the observed range. Price is
-    not an input, so imputing before the leave-one-out loop leaks no prices.
-    """
-    numeric_columns = [
-        attribute.column
-        for attribute in PRICE_MODEL_ATTRIBUTES
-        if attribute.kind is not ValueKind.CATEGORY
-    ]
-    category_columns = [
-        attribute.column
-        for attribute in PRICE_MODEL_ATTRIBUTES
-        if attribute.kind is ValueKind.CATEGORY
-    ]
-    observed = parsed_attributes[numeric_columns]
-    empty_columns = observed.columns[observed.isna().all()].tolist()
-    if empty_columns:
-        raise ValueError(f"Attributes without any values: {empty_columns}")
-
-    log_columns = column_names(PRICE_LOG_ATTRIBUTES)
-    transformed = observed.copy()
-    transformed[log_columns] = np.log1p(transformed[log_columns])
-    means = transformed.mean()
-    stds = transformed.std(ddof=0).replace(0.0, 1.0)
-    standardized = (transformed - means) / stds
-    one_hot = pd.get_dummies(parsed_attributes[category_columns], dtype=float)
-
-    imputer = IterativeImputer(
-        max_iter=IMPUTER_MAX_ITER,
-        keep_empty_features=True,
-        skip_complete=True,
-    )
-    filled = imputer.fit_transform(pd.concat([standardized, one_hot], axis=1))
-    filled_numeric = pd.DataFrame(
-        filled[:, : len(numeric_columns)],
-        index=parsed_attributes.index,
-        columns=numeric_columns,
-    )
-    filled_numeric = filled_numeric * stds + means
-    filled_numeric[log_columns] = np.expm1(filled_numeric[log_columns])
-    filled_numeric = filled_numeric.clip(observed.min(), observed.max(), axis=1)
-
-    imputed_attributes = parsed_attributes.copy()
-    imputed_attributes[numeric_columns] = observed.fillna(filled_numeric)
-    return imputed_attributes
-
-
 # --- Feature scoring ---------------------------------------------------------
 
 
@@ -238,23 +190,21 @@ def score_feature(values: pd.Series, feature: FeatureConfig) -> pd.Series:
             assert_never(feature.attribute.kind)
 
 
-def score_features(imputed_attributes: pd.DataFrame) -> pd.DataFrame:
-    """One row per laptop, one column per feature, in FEATURES order. Raise if a score is still missing."""
+def score_features(parsed_attributes: pd.DataFrame) -> pd.DataFrame:
+    """One row per laptop, one column per feature, in FEATURES order; gaps filled from the other columns."""
     feature_scores = pd.DataFrame(
         {
             feature.attribute.column: score_feature(
-                imputed_attributes[feature.attribute.column], feature
+                parsed_attributes[feature.attribute.column], feature
             )
             for feature in FEATURES
         },
-        index=imputed_attributes.index,
+        index=parsed_attributes.index,
     )
-    missing_columns = feature_scores.columns[feature_scores.isna().any()].tolist()
-    if missing_columns:
-        raise ValueError(
-            f"Scored columns with gaps that imputation does not fill: {missing_columns}"
-        )
-    return feature_scores
+    imputer = IterativeImputer(
+        max_iter=IMPUTER_MAX_ITER, min_value=0, max_value=1, skip_complete=True
+    ).set_output(transform="pandas")
+    return imputer.fit_transform(feature_scores)
 
 
 # --- Weights -----------------------------------------------------------------
@@ -424,7 +374,7 @@ def add_price_terms(features: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_preprocessor() -> Pipeline:
-    """One-hot encode, log and/or scale numeric columns, then add PRICE_TERMS. Inputs arrive imputed."""
+    """One-hot encode, log and/or scale numeric columns, impute numeric gaps from all columns, then add PRICE_TERMS."""
     log_columns = column_names(PRICE_LOG_ATTRIBUTES)
     linear_columns = column_names(PRICE_LINEAR_ATTRIBUTES)
     encoder = ColumnTransformer(
@@ -437,6 +387,11 @@ def build_preprocessor() -> Pipeline:
             ),
         ],
         verbose_feature_names_out=False,
+    )
+    imputer = IterativeImputer(
+        max_iter=IMPUTER_MAX_ITER,
+        keep_empty_features=True,
+        skip_complete=True,
     )
     log_and_scale = Pipeline(
         [
@@ -456,6 +411,7 @@ def build_preprocessor() -> Pipeline:
         [
             ("encode", encoder),
             ("scale", scaler),
+            ("impute", imputer),
             ("terms", FunctionTransformer(add_price_terms)),
         ]
     ).set_output(transform="pandas")
@@ -463,8 +419,9 @@ def build_preprocessor() -> Pipeline:
 
 @dataclass(frozen=True)
 class PriceModelQuality:
-    laptop_count: int
     median_abs_error_percent: float
+    min_median_abs_error_percent: float
+    max_median_abs_error_percent: float
     baseline_median_abs_error_percent: float
     log_r2_vs_baseline: float
 
@@ -474,26 +431,46 @@ def median_abs_percent_error(log_residuals: np.ndarray) -> float:
     return float(np.median(np.abs(np.expm1(log_residuals))) * 100.0)
 
 
-def measure_price_model_quality(
-    log_prices: np.ndarray, predicted_log_prices: np.ndarray
-) -> PriceModelQuality:
-    """Compare LOO predictions with a LOO mean-log-price baseline."""
-    laptop_count = log_prices.size
-    baseline_log_prices = (log_prices.sum() - log_prices) / (laptop_count - 1)
-    model_residuals = log_prices - predicted_log_prices
-    baseline_residuals = log_prices - baseline_log_prices
+def hardware_groups(parsed_attributes: pd.DataFrame) -> np.ndarray:
+    """Group id per laptop: listings with the same brand, CPU score and GPU score share one."""
+    keys = parsed_attributes[
+        column_names((Attribute.BRAND, Attribute.MULTI_CORE, Attribute.GPU_OPENCL))
+    ]
+    return keys.groupby(list(keys.columns), dropna=False).ngroup().to_numpy()
 
-    baseline_squared_error = np.sum(baseline_residuals**2)
-    if baseline_squared_error == 0:
-        raise ValueError("All prices are identical; model quality is undefined.")
+
+def measure_price_model_quality(
+    model_inputs: pd.DataFrame, log_prices: np.ndarray, groups: np.ndarray
+) -> PriceModelQuality:
+    """Repeated grouped K-fold against a mean-log-price baseline fitted on the same folds."""
+    median_errors, baseline_median_errors, log_r2_values = [], [], []
+    for repeat in range(PRICE_CV_REPEATS):
+        folds = GroupKFold(
+            n_splits=PRICE_CV_FOLDS, shuffle=True, random_state=PRICE_CV_SEED + repeat
+        )
+        predicted = np.empty_like(log_prices)
+        baseline = np.empty_like(log_prices)
+        for train, test in folds.split(model_inputs, log_prices, groups):
+            model = build_price_model().fit(model_inputs.iloc[train], log_prices[train])
+            predicted[test] = model.predict(model_inputs.iloc[test])
+            baseline[test] = log_prices[train].mean()
+
+        model_residuals = log_prices - predicted
+        baseline_residuals = log_prices - baseline
+        if not np.any(baseline_residuals):
+            raise ValueError("All prices are identical; model quality is undefined.")
+        median_errors.append(median_abs_percent_error(model_residuals))
+        baseline_median_errors.append(median_abs_percent_error(baseline_residuals))
+        log_r2_values.append(
+            1.0 - np.sum(model_residuals**2) / np.sum(baseline_residuals**2)
+        )
 
     return PriceModelQuality(
-        laptop_count=laptop_count,
-        median_abs_error_percent=median_abs_percent_error(model_residuals),
-        baseline_median_abs_error_percent=median_abs_percent_error(baseline_residuals),
-        log_r2_vs_baseline=float(
-            1.0 - np.sum(model_residuals**2) / baseline_squared_error
-        ),
+        median_abs_error_percent=float(np.mean(median_errors)),
+        min_median_abs_error_percent=float(np.min(median_errors)),
+        max_median_abs_error_percent=float(np.max(median_errors)),
+        baseline_median_abs_error_percent=float(np.mean(baseline_median_errors)),
+        log_r2_vs_baseline=float(np.mean(log_r2_values)),
     )
 
 
@@ -509,25 +486,31 @@ def select_price_model_inputs(parsed_attributes: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_price_model() -> Pipeline:
-    """Bayesian ridge on log price; regularization is estimated from the rows it is fitted on."""
+    """Huber regression on log price: overpriced outlier listings pull the fit less."""
     return Pipeline(
         [
             ("preprocess", build_preprocessor()),
-            ("regressor", BayesianRidge()),
+            (
+                "regressor",
+                HuberRegressor(
+                    alpha=PRICE_HUBER_ALPHA,
+                    epsilon=PRICE_HUBER_EPSILON,
+                    max_iter=PRICE_HUBER_MAX_ITER,
+                ),
+            ),
         ]
     )
 
 
-def print_price_model_quality(
-    quality: PriceModelQuality, model_name: str, ridge_alpha: float
-) -> None:
+def print_price_model_quality(quality: PriceModelQuality) -> None:
+    print("Fair-price model:")
     print(
-        f"Fair-price model ({model_name}), leave-one-out over {quality.laptop_count} laptops:"
+        f"  median error:           {quality.median_abs_error_percent:.1f}% "
+        f"(runs {quality.min_median_abs_error_percent:.1f}-"
+        f"{quality.max_median_abs_error_percent:.1f}%)"
     )
-    print(f"  median error:           {quality.median_abs_error_percent:.1f}%")
     print(f"  baseline median error:  {quality.baseline_median_abs_error_percent:.1f}%")
     print(f"  R² vs baseline (log):   {quality.log_r2_vs_baseline:.2f}")
-    print(f"  equivalent Ridge alpha: {ridge_alpha:g}")
     print()
 
 
@@ -548,11 +531,10 @@ def estimate_fair_prices(
         cross_val_predict(price_model, model_inputs, log_prices, cv=LeaveOneOut()),
         dtype=float,
     )
-    regressor = price_model.fit(model_inputs, log_prices).named_steps["regressor"]
-    ridge_alpha = regressor.lambda_ / regressor.alpha_
-
-    quality = measure_price_model_quality(log_prices, predicted_log_prices)
-    print_price_model_quality(quality, type(regressor).__name__, ridge_alpha)
+    quality = measure_price_model_quality(
+        model_inputs, log_prices, hardware_groups(parsed_attributes)
+    )
+    print_price_model_quality(quality)
 
     return pd.DataFrame(
         {
@@ -586,30 +568,24 @@ def build_shortlist(
 
 @dataclass(frozen=True)
 class ActiveLaptops:
-    """Parsed and scored laptops that have a URL, all sharing one index.
-
-    parsed_attributes keeps the gaps; imputed_attributes has them filled.
-    """
+    """Parsed and scored laptops that have a URL, all sharing one index."""
 
     names: pd.Series
     prices: pd.Series
     parsed_attributes: pd.DataFrame
-    imputed_attributes: pd.DataFrame
     feature_scores: pd.DataFrame
 
 
 def build_active_laptops(laptop_table: pd.DataFrame) -> ActiveLaptops:
-    """Parse, impute and score every row (imputation and min–max ranges use all rows), then keep laptops with a URL."""
+    """Parse and score every row (min–max ranges use all rows), then keep laptops with a URL."""
     parsed_attributes = parse_attributes(laptop_table)
-    imputed_attributes = impute_attributes(parsed_attributes)
-    feature_scores = score_features(imputed_attributes)
+    feature_scores = score_features(parsed_attributes)
     has_url = normalize_text(laptop_table[Column.URL]).notna()
     active_table = laptop_table.loc[has_url]
     return ActiveLaptops(
         names=active_table[Column.NAME],
         prices=parse_prices(active_table),
         parsed_attributes=parsed_attributes.loc[has_url],
-        imputed_attributes=imputed_attributes.loc[has_url],
         feature_scores=feature_scores.loc[has_url],
     )
 
@@ -647,7 +623,7 @@ def build_report(laptops: ActiveLaptops) -> pd.DataFrame:
         [
             laptops.names,
             laptops.prices,
-            estimate_fair_prices(laptops.imputed_attributes, laptops.prices),
+            estimate_fair_prices(laptops.parsed_attributes, laptops.prices),
             analyze_scores(laptops),
         ],
         axis=1,
