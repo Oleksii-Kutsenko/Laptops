@@ -7,14 +7,19 @@ from pathlib import Path
 INPUT_CSV = Path(__file__).with_name("laptops.csv")
 SHORTLIST_CSV = INPUT_CSV.with_name("shortlist.csv")
 
-# --- Scoring -----------------------------------------------------------------
-
-SCORE_IMPUTER_NEIGHBORS = 5
-
 # --- Fair-price model --------------------------------------------------------
 
 MIN_REGRESSION_ROWS = 10
 IMPUTER_MAX_ITER = 50
+PRICE_HUBER_ALPHA = 10.0
+PRICE_HUBER_EPSILON = 1.2
+PRICE_HUBER_MAX_ITER = 1000
+
+# Accuracy check: grouped K-fold, repeated. Listings with the same brand, CPU score
+# and GPU score form one group and are always held out together.
+PRICE_CV_FOLDS = 10
+PRICE_CV_REPEATS = 10
+PRICE_CV_SEED = 0
 
 # --- Weight sensitivity ------------------------------------------------------
 
@@ -99,17 +104,17 @@ class FeatureConfig:
 
 
 FEATURES: tuple[FeatureConfig, ...] = (
-    FeatureConfig(Attribute.MULTI_CORE, weight=0.16),
-    FeatureConfig(Attribute.RAM, weight=0.15),
-    FeatureConfig(Attribute.GPU_OPENCL, weight=0.14),
-    FeatureConfig(Attribute.TEMPERATURE, weight=0.14, invert=True),
-    FeatureConfig(Attribute.BATTERY, weight=0.09),
-    FeatureConfig(Attribute.CONDITION, weight=0.09, mapping=CONDITION_SCORES),
-    FeatureConfig(Attribute.WEIGHT, weight=0.07, invert=True),
-    FeatureConfig(Attribute.STORAGE, weight=0.05),
-    FeatureConfig(Attribute.SYSTEM, weight=0.04, mapping=SYSTEM_SCORES),
-    FeatureConfig(Attribute.PPI, weight=0.04),
-    FeatureConfig(Attribute.BRAND_RELIABILITY, weight=0.03, invert=True),
+    FeatureConfig(Attribute.MULTI_CORE, weight=0.159),
+    FeatureConfig(Attribute.RAM, weight=0.149),
+    FeatureConfig(Attribute.GPU_OPENCL, weight=0.139),
+    FeatureConfig(Attribute.TEMPERATURE, weight=0.139, invert=True),
+    FeatureConfig(Attribute.BATTERY, weight=0.089),
+    FeatureConfig(Attribute.CONDITION, weight=0.089, mapping=CONDITION_SCORES),
+    FeatureConfig(Attribute.WEIGHT, weight=0.069, invert=True),
+    FeatureConfig(Attribute.STORAGE, weight=0.049),
+    FeatureConfig(Attribute.SYSTEM, weight=0.040, mapping=SYSTEM_SCORES),
+    FeatureConfig(Attribute.PPI, weight=0.048),
+    FeatureConfig(Attribute.BRAND_RELIABILITY, weight=0.030, invert=True),
 )
 
 # Minimum value per attribute; the shortlist is the Pareto front among laptops meeting all.
@@ -124,7 +129,6 @@ PRICE_LOG_ATTRIBUTES: tuple[Attribute, ...] = (
     Attribute.STORAGE,
 )
 PRICE_LINEAR_ATTRIBUTES: tuple[Attribute, ...] = (
-    Attribute.BRAND_RELIABILITY,
     Attribute.YEAR,
     Attribute.SCREEN_SIZE,
     Attribute.TEMPERATURE,
@@ -188,7 +192,6 @@ class PriceTerm:
 
 APPLE = Indicator(Attribute.BRAND, "apple")
 NOT_APPLE_GPU = Indicator(Attribute.GPU_VENDOR, "apple", present=False)
-REFURBISHED = Indicator(Attribute.CONDITION, "refurbished")
 USED = Indicator(Attribute.CONDITION, "used")
 
 PRICE_TERMS: tuple[PriceTerm, ...] = (
@@ -196,8 +199,7 @@ PRICE_TERMS: tuple[PriceTerm, ...] = (
     PriceTerm("apple_ram", (APPLE, Attribute.RAM)),
     PriceTerm("apple_storage", (APPLE, Attribute.STORAGE)),
     PriceTerm("is_intel_mac", (APPLE, NOT_APPLE_GPU)),
-    # Second-hand laptops lose value with age at their own rate.
-    PriceTerm("refurbished_year", (REFURBISHED, Attribute.YEAR)),
+    # Used laptops lose value with age at their own rate.
     PriceTerm("used_year", (USED, Attribute.YEAR)),
     # Curves and interactions.
     PriceTerm("multi_core_sq", (Attribute.MULTI_CORE, Attribute.MULTI_CORE)),

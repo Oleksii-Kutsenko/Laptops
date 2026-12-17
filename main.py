@@ -9,9 +9,9 @@ import pandas as pd
 from scipy.stats import rankdata
 from sklearn.compose import ColumnTransformer
 from sklearn.experimental import enable_iterative_imputer  # noqa: F401
-from sklearn.impute import IterativeImputer, KNNImputer
-from sklearn.linear_model import BayesianRidge
-from sklearn.model_selection import LeaveOneOut, cross_val_predict
+from sklearn.impute import IterativeImputer
+from sklearn.linear_model import HuberRegressor
+from sklearn.model_selection import GroupKFold, LeaveOneOut, cross_val_predict
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import (
     FunctionTransformer,
@@ -30,11 +30,16 @@ from config import (
     PERTURB_SEED,
     PERTURB_SPREAD,
     PRICE_CATEGORY_ATTRIBUTES,
+    PRICE_CV_FOLDS,
+    PRICE_CV_REPEATS,
+    PRICE_CV_SEED,
+    PRICE_HUBER_ALPHA,
+    PRICE_HUBER_EPSILON,
+    PRICE_HUBER_MAX_ITER,
     PRICE_LINEAR_ATTRIBUTES,
     PRICE_LOG_ATTRIBUTES,
     PRICE_MODEL_ATTRIBUTES,
     PRICE_TERMS,
-    SCORE_IMPUTER_NEIGHBORS,
     SHORTLIST_CSV,
     Attribute,
     Column,
@@ -186,7 +191,7 @@ def score_feature(values: pd.Series, feature: FeatureConfig) -> pd.Series:
 
 
 def score_features(parsed_attributes: pd.DataFrame) -> pd.DataFrame:
-    """One row per laptop, one column per feature, in FEATURES order; gaps filled from the nearest laptops."""
+    """One row per laptop, one column per feature, in FEATURES order; gaps filled from the other columns."""
     feature_scores = pd.DataFrame(
         {
             feature.attribute.column: score_feature(
@@ -196,9 +201,9 @@ def score_features(parsed_attributes: pd.DataFrame) -> pd.DataFrame:
         },
         index=parsed_attributes.index,
     )
-    imputer = KNNImputer(n_neighbors=SCORE_IMPUTER_NEIGHBORS).set_output(
-        transform="pandas"
-    )
+    imputer = IterativeImputer(
+        max_iter=IMPUTER_MAX_ITER, min_value=0, max_value=1, skip_complete=True
+    ).set_output(transform="pandas")
     return imputer.fit_transform(feature_scores)
 
 
@@ -414,8 +419,9 @@ def build_preprocessor() -> Pipeline:
 
 @dataclass(frozen=True)
 class PriceModelQuality:
-    laptop_count: int
     median_abs_error_percent: float
+    min_median_abs_error_percent: float
+    max_median_abs_error_percent: float
     baseline_median_abs_error_percent: float
     log_r2_vs_baseline: float
 
@@ -425,26 +431,46 @@ def median_abs_percent_error(log_residuals: np.ndarray) -> float:
     return float(np.median(np.abs(np.expm1(log_residuals))) * 100.0)
 
 
-def measure_price_model_quality(
-    log_prices: np.ndarray, predicted_log_prices: np.ndarray
-) -> PriceModelQuality:
-    """Compare LOO predictions with a LOO mean-log-price baseline."""
-    laptop_count = log_prices.size
-    baseline_log_prices = (log_prices.sum() - log_prices) / (laptop_count - 1)
-    model_residuals = log_prices - predicted_log_prices
-    baseline_residuals = log_prices - baseline_log_prices
+def hardware_groups(parsed_attributes: pd.DataFrame) -> np.ndarray:
+    """Group id per laptop: listings with the same brand, CPU score and GPU score share one."""
+    keys = parsed_attributes[
+        column_names((Attribute.BRAND, Attribute.MULTI_CORE, Attribute.GPU_OPENCL))
+    ]
+    return keys.groupby(list(keys.columns), dropna=False).ngroup().to_numpy()
 
-    baseline_squared_error = np.sum(baseline_residuals**2)
-    if baseline_squared_error == 0:
-        raise ValueError("All prices are identical; model quality is undefined.")
+
+def measure_price_model_quality(
+    model_inputs: pd.DataFrame, log_prices: np.ndarray, groups: np.ndarray
+) -> PriceModelQuality:
+    """Repeated grouped K-fold against a mean-log-price baseline fitted on the same folds."""
+    median_errors, baseline_median_errors, log_r2_values = [], [], []
+    for repeat in range(PRICE_CV_REPEATS):
+        folds = GroupKFold(
+            n_splits=PRICE_CV_FOLDS, shuffle=True, random_state=PRICE_CV_SEED + repeat
+        )
+        predicted = np.empty_like(log_prices)
+        baseline = np.empty_like(log_prices)
+        for train, test in folds.split(model_inputs, log_prices, groups):
+            model = build_price_model().fit(model_inputs.iloc[train], log_prices[train])
+            predicted[test] = model.predict(model_inputs.iloc[test])
+            baseline[test] = log_prices[train].mean()
+
+        model_residuals = log_prices - predicted
+        baseline_residuals = log_prices - baseline
+        if not np.any(baseline_residuals):
+            raise ValueError("All prices are identical; model quality is undefined.")
+        median_errors.append(median_abs_percent_error(model_residuals))
+        baseline_median_errors.append(median_abs_percent_error(baseline_residuals))
+        log_r2_values.append(
+            1.0 - np.sum(model_residuals**2) / np.sum(baseline_residuals**2)
+        )
 
     return PriceModelQuality(
-        laptop_count=laptop_count,
-        median_abs_error_percent=median_abs_percent_error(model_residuals),
-        baseline_median_abs_error_percent=median_abs_percent_error(baseline_residuals),
-        log_r2_vs_baseline=float(
-            1.0 - np.sum(model_residuals**2) / baseline_squared_error
-        ),
+        median_abs_error_percent=float(np.mean(median_errors)),
+        min_median_abs_error_percent=float(np.min(median_errors)),
+        max_median_abs_error_percent=float(np.max(median_errors)),
+        baseline_median_abs_error_percent=float(np.mean(baseline_median_errors)),
+        log_r2_vs_baseline=float(np.mean(log_r2_values)),
     )
 
 
@@ -460,25 +486,31 @@ def select_price_model_inputs(parsed_attributes: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_price_model() -> Pipeline:
-    """Bayesian ridge on log price; regularization is estimated from the rows it is fitted on."""
+    """Huber regression on log price: overpriced outlier listings pull the fit less."""
     return Pipeline(
         [
             ("preprocess", build_preprocessor()),
-            ("regressor", BayesianRidge()),
+            (
+                "regressor",
+                HuberRegressor(
+                    alpha=PRICE_HUBER_ALPHA,
+                    epsilon=PRICE_HUBER_EPSILON,
+                    max_iter=PRICE_HUBER_MAX_ITER,
+                ),
+            ),
         ]
     )
 
 
-def print_price_model_quality(
-    quality: PriceModelQuality, model_name: str, ridge_alpha: float
-) -> None:
+def print_price_model_quality(quality: PriceModelQuality) -> None:
+    print("Fair-price model:")
     print(
-        f"Fair-price model ({model_name}), leave-one-out over {quality.laptop_count} laptops:"
+        f"  median error:           {quality.median_abs_error_percent:.1f}% "
+        f"(runs {quality.min_median_abs_error_percent:.1f}-"
+        f"{quality.max_median_abs_error_percent:.1f}%)"
     )
-    print(f"  median error:           {quality.median_abs_error_percent:.1f}%")
     print(f"  baseline median error:  {quality.baseline_median_abs_error_percent:.1f}%")
     print(f"  R² vs baseline (log):   {quality.log_r2_vs_baseline:.2f}")
-    print(f"  equivalent Ridge alpha: {ridge_alpha:g}")
     print()
 
 
@@ -499,11 +531,10 @@ def estimate_fair_prices(
         cross_val_predict(price_model, model_inputs, log_prices, cv=LeaveOneOut()),
         dtype=float,
     )
-    regressor = price_model.fit(model_inputs, log_prices).named_steps["regressor"]
-    ridge_alpha = regressor.lambda_ / regressor.alpha_
-
-    quality = measure_price_model_quality(log_prices, predicted_log_prices)
-    print_price_model_quality(quality, type(regressor).__name__, ridge_alpha)
+    quality = measure_price_model_quality(
+        model_inputs, log_prices, hardware_groups(parsed_attributes)
+    )
+    print_price_model_quality(quality)
 
     return pd.DataFrame(
         {
